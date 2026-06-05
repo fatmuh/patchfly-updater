@@ -1,0 +1,18 @@
+# Build artifacts
+target/
+Cargo.lock
+*.so
+*.dll
+*.dylib
+.gradle/
+build/
+android/build/
+
+# Test artifacts
+test_output.txt
+test_err.txt
+test-data/
+
+# Screenshots
+*.png
+ui_dump.xml
