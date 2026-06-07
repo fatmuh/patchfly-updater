@@ -2,12 +2,12 @@
 name = "patchfly-updater"
 version = "0.1.0"
 edition = "2021"
-description = "Patchfly native updater — bsdiff-based libapp.so swap for Android"
+description = "Patchfly native updater — bsdiff-based libapp/App patching for Android & iOS"
 license = "MIT"
 
 [lib]
 name = "patchfly_updater"
-crate-type = ["cdylib"]   # Compile to .so for Android JNI
+crate-type = ["cdylib", "staticlib"]
 
 [dependencies]
 # bsdiff (decode side)
@@ -16,13 +16,17 @@ qbsdiff = "1.4"
 # Error handling
 thiserror = "1"
 
-# Logging (Android logcat)
-android_logger = "0.14"
+# Logging — per-platform backend
 log = "0.4"
-# (env_logger is dev-only; Android uses android_logger)
 
-# JNI bindings (only needed when we add JNI shim in Phase 2)
+# Android: logcat
+[target.'cfg(target_os = "android")'.dependencies]
+android_logger = "0.14"
 jni = "0.21"
+
+# iOS / macOS: oslog
+[target.'cfg(target_os = "ios")'.dependencies]
+oslog = "0.2"
 
 [profile.release]
 opt-level = 3

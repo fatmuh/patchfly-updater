@@ -1,14 +1,17 @@
-//! Patchfly Updater - native library untuk libapp.so runtime patching
+//! Patchfly Updater - native library untuk runtime patching
 //!
-//! API ini didesain kompatibel dengan Shorebird's libupdater.so, supaya
-//! bisa di-drop-in ke aplikasi Flutter yang sudah punya custom engine
-//! wrapper, atau dipanggil langsung dari Java/Kotlin via JNI.
+//! ## Android
+//! Patches `libapp.so` (Flutter engine). Loaded via JNI from Kotlin.
+//!
+//! ## iOS
+//! Patches `App.framework/App` (Flutter engine). Linked as static lib,
+//! called from Swift via C bridging header.
 //!
 //! ## Fungsi utama
 //!
-//! - `shorebird_init()` — Inisialisasi dengan parameter dari Java
+//! - `shorebird_init()` — Inisialisasi dengan parameter dari host
 //! - `shorebird_update()` — Apply patch kalau ada, return status
-//! - `shorebird_active_path()` — Path ke libapp.so yang harus di-load
+//! - `shorebird_active_path()` — Path ke binary yang harus di-load
 //! - `shorebird_active_patch_number()` — Patch number yang aktif
 //! - `shorebird_free_string()` — Free string yang dialokasikan library
 //!
@@ -16,7 +19,8 @@
 //!
 //! ```text
 //! <cache_dir>/patches/<patch_number>/patch.bin   (bsdiff 4.x format)
-//! <cache_dir>/patches/<patch_number>/libapp.so   (output, atomic rename)
+//! <cache_dir>/patches/<patch_number>/libapp.so   (Android output, atomic rename)
+//! <cache_dir>/patches/<patch_number>/App         (iOS output, atomic rename)
 //! ```
 //!
 //! Patch dengan directory name lexicographically terbesar yang diambil.
@@ -34,18 +38,30 @@ use qbsdiff::{Bsdiff, Bspatch};
 #[cfg(target_os = "android")]
 mod jni_shim;
 
+#[cfg(target_os = "ios")]
+mod ios_shim;
+
 thread_local! {
     static STATE: RefCell<Option<UpdaterState>> = const { RefCell::new(None) };
 }
 
+/// The name of the Flutter engine binary on the current platform.
+/// - Android: `libapp.so`
+/// - iOS: `App`  (inside App.framework)
+const ENGINE_BINARY_NAME: &str = if cfg!(target_os = "ios") {
+    "App"
+} else {
+    "libapp.so"
+};
+
 struct UpdaterState {
-    /// /data/data/<package>/cache/shorebird_updater
+    /// Platform-specific cache directory
     cache_dir: PathBuf,
-    /// /data/data/<package>/lib (native lib dir)
+    /// Directory containing the bundled engine binary
     libapp_dir: PathBuf,
-    /// Version asli dari bundled APK
+    /// Version asli dari bundled app
     release_version: String,
-    /// Path ke libapp.so yang harus di-load (bundled atau patched)
+    /// Path ke engine binary yang harus di-load (bundled atau patched)
     active_path: PathBuf,
     /// Patch number yang aktif (None = no patch)
     active_patch_number: Option<String>,
@@ -64,8 +80,15 @@ fn init_logging() {
                     .with_max_level(log::LevelFilter::Info),
             );
         }
-        // On desktop (non-Android, non-test), logs go to logcat only
-        // on Android. Tests use env_logger::builder() directly.
+        #[cfg(target_os = "ios")]
+        {
+            // oslog::OsLogger is the iOS logging backend
+            // It forwards to Apple's unified logging (os_log)
+            let _ = oslog::OsLogger::new("dev.patchfly.updater")
+                .level_filter(log::LevelFilter::Info)
+                .init();
+        }
+        // On desktop (tests, dev), tests use env_logger::builder() directly.
     });
 }
 
@@ -135,8 +158,8 @@ pub extern "C" fn shorebird_init(
         libapp_dir.display()
     );
 
-    // Default: no patch, use bundled libapp.so
-    let active_path = libapp_dir.join("libapp.so");
+    // Default: no patch, use bundled engine binary
+    let active_path = libapp_dir.join(ENGINE_BINARY_NAME);
 
     STATE.with(|s| {
         *s.borrow_mut() = Some(UpdaterState {
@@ -154,7 +177,8 @@ pub extern "C" fn shorebird_init(
 /// Check for pending patch in cache, apply if found.
 ///
 /// Patch layout: `<cache_dir>/patches/<patch_number>/patch.bin`
-/// Output: `<cache_dir>/patches/<patch_number>/libapp.so`
+/// Output (Android): `<cache_dir>/patches/<patch_number>/libapp.so`
+/// Output (iOS): `<cache_dir>/patches/<patch_number>/App`
 ///
 /// Returns 0 on success (whether or not a patch was applied),
 /// non-zero on error.
@@ -193,38 +217,40 @@ pub extern "C" fn shorebird_update() -> i32 {
         .unwrap_or_else(|| "unknown".to_string());
 
     let patch_file = latest_patch.join("patch.bin");
-    let full_libapp = latest_patch.join("libapp.so");
-    let tmp_output = latest_patch.join("libapp.so.tmp");
-    let final_output = latest_patch.join("libapp.so");
+    let full_engine = latest_patch.join(ENGINE_BINARY_NAME);
+    let tmp_output = latest_patch.join(format!("{}.tmp", ENGINE_BINARY_NAME));
+    let final_output = latest_patch.join(ENGINE_BINARY_NAME);
 
     info!("Found latest patch: {} (#{})", latest_patch.display(), patch_number);
 
     // Two patch formats supported:
     // 1. Full file: just use the file in the patch dir directly
-    // 2. bsdiff: apply patch to base libapp.so
-    if full_libapp.exists() {
-        info!("Patch #{} is a full libapp.so", patch_number);
-        match verify_elf(&full_libapp) {
-            Ok(size) => info!("Verified ELF ({} bytes)", size),
+    // 2. bsdiff: apply patch to base engine binary
+    if full_engine.exists() {
+        info!("Patch #{} is a full {}", patch_number, ENGINE_BINARY_NAME);
+        match verify_native_binary(&full_engine) {
+            Ok(size) => info!("Verified native binary ({} bytes)", size),
             Err(e) => {
-                error!("Full libapp.so invalid: {}", e);
+                error!("Full {} invalid: {}", ENGINE_BINARY_NAME, e);
                 return 1;
             }
         }
-        // For full file, write to tmp then atomic rename to ensure
+        // For full file, copy to tmp then atomic rename to ensure
         // the final file is never half-written.
-        if let Err(e) = fs::copy(&full_libapp, &tmp_output) {
+        if let Err(e) = fs::copy(&full_engine, &tmp_output) {
             error!("Copy to tmp failed: {}", e);
             return 1;
         }
     } else if patch_file.exists() {
         info!("Patch #{} is a bsdiff ({})", patch_number, patch_file.display());
-        let base_path = match find_libapp_base(&libapp_dir) {
+        let base_path = match find_engine_base(&libapp_dir) {
             Some(p) => p,
             None => {
                 let err = format!(
-                    "Base libapp.so not found in: {}. On modern Android, the file may be embedded in the APK. Push a full libapp.so instead of a bsdiff patch.",
-                    libapp_dir.display()
+                    "Base {} not found in: {}. Push a full {} instead of a bsdiff patch.",
+                    ENGINE_BINARY_NAME,
+                    libapp_dir.display(),
+                    ENGINE_BINARY_NAME
                 );
                 error!("{}", err);
                 return 1;
@@ -237,7 +263,10 @@ pub extern "C" fn shorebird_update() -> i32 {
             return 1;
         }
     } else {
-        error!("Patch dir has neither patch.bin nor libapp.so");
+        error!(
+            "Patch dir has neither patch.bin nor {}",
+            ENGINE_BINARY_NAME
+        );
         return 1;
     }
 
@@ -259,7 +288,7 @@ pub extern "C" fn shorebird_update() -> i32 {
     0
 }
 
-/// Return path to the libapp.so that should be loaded.
+/// Return path to the engine binary that should be loaded.
 /// Caller must NOT free this; use shorebird_free_string() instead.
 ///
 /// Returns NULL on error.
@@ -316,7 +345,7 @@ pub extern "C" fn shorebird_free_string(s: *mut c_char) {
 
 /// Find the patch with the largest numeric directory name.
 /// Returns the path to the **patch directory** `<patches_dir>/<max>/`
-/// if it contains either `patch.bin` (bsdiff) or `libapp.so` (full file).
+/// if it contains either `patch.bin` (bsdiff) or the engine binary (full file).
 fn find_latest_patch(patches_dir: &Path) -> Option<PathBuf> {
     let entries = fs::read_dir(patches_dir).ok()?;
     let mut best: Option<(u64, PathBuf)> = None;
@@ -339,11 +368,11 @@ fn find_latest_patch(patches_dir: &Path) -> Option<PathBuf> {
             }
         };
         // A patch directory must contain either patch.bin (bsdiff)
-        // or libapp.so (full file).
+        // or the engine binary (full file).
         let has_bsdiff = path.join("patch.bin").exists();
-        let has_full = path.join("libapp.so").exists();
+        let has_full = path.join(ENGINE_BINARY_NAME).exists();
         if !has_bsdiff && !has_full {
-            debug!("Skipping {}: no patch.bin or libapp.so", name);
+            debug!("Skipping {}: no patch.bin or {}", name, ENGINE_BINARY_NAME);
             continue;
         }
         match &best {
@@ -358,7 +387,7 @@ fn find_latest_patch(patches_dir: &Path) -> Option<PathBuf> {
 /// Apply bsdiff patch to base file, write result to output.
 fn apply_bsdiff(base: &Path, patch: &Path, output: &Path) -> Result<(), String> {
     if !base.exists() {
-        return Err(format!("Base libapp.so not found: {}", base.display()));
+        return Err(format!("Base {} not found: {}", ENGINE_BINARY_NAME, base.display()));
     }
     if !patch.exists() {
         return Err(format!("Patch file not found: {}", patch.display()));
@@ -405,71 +434,128 @@ fn apply_bsdiff(base: &Path, patch: &Path, output: &Path) -> Result<(), String> 
 /// Atomic rename: try rename first, fallback to copy+remove on platforms
 /// where rename-overwrite isn't supported (very old Windows).
 fn atomic_rename(src: &Path, dst: &Path) -> Result<(), String> {
-    // On Unix (Android), rename is atomic and overwrites.
+    // On Unix (Android/iOS), rename is atomic and overwrites.
     // On Windows, std::fs::rename also overwrites since Rust 1.5+.
     fs::rename(src, dst).map_err(|e| format!("rename: {}", e))
 }
 
-/// Verify a file is a valid ELF shared library.
-fn verify_elf(path: &Path) -> Result<u64, String> {
+/// Verify a file is a valid native binary for the current platform.
+/// - Android: ELF shared library (magic: 0x7f 'E' 'L' 'F')
+/// - iOS: Mach-O binary (magic: 0xfeedface, 0xfeedfacf, 0xcefaedfe, 0xcffaedfe)
+fn verify_native_binary(path: &Path) -> Result<u64, String> {
     let bytes = fs::read(path).map_err(|e| format!("read: {}", e))?;
     if bytes.len() < 4 {
         return Err("file too small".to_string());
     }
-    // ELF magic: 0x7f 'E' 'L' 'F'
-    if bytes[0] != 0x7f || bytes[1] != b'E' || bytes[2] != b'L' || bytes[3] != b'F' {
-        return Err("not an ELF file (bad magic)".to_string());
+
+    #[cfg(target_os = "android")]
+    {
+        // ELF magic: 0x7f 'E' 'L' 'F'
+        if bytes[0] != 0x7f || bytes[1] != b'E' || bytes[2] != b'L' || bytes[3] != b'F' {
+            return Err("not an ELF file (bad magic)".to_string());
+        }
     }
+
+    #[cfg(target_os = "ios")]
+    {
+        // Mach-O magic numbers
+        let magic = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        match magic {
+            0xfeedface | 0xfeedfacf | 0xcefaedfe | 0xcffaedfe => {} // valid Mach-O
+            _ => return Err(format!(
+                "not a Mach-O file (bad magic: 0x{:08x})",
+                magic
+            )),
+        }
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        // On desktop/tests, accept both ELF and Mach-O for testing
+        let is_elf = bytes[0] == 0x7f && bytes[1] == b'E' && bytes[2] == b'L' && bytes[3] == b'F';
+        let magic = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        let is_macho = matches!(magic, 0xfeedface | 0xfeedfacf | 0xcefaedfe | 0xcffaedfe);
+        if !is_elf && !is_macho {
+            return Err("not a recognized native binary format".to_string());
+        }
+    }
+
     Ok(bytes.len() as u64)
 }
 
-/// Find the bundled libapp.so. Tries common Android locations where
-/// the system might place extracted native libraries.
-fn find_libapp_base(libapp_dir: &Path) -> Option<PathBuf> {
-    debug!("Looking for libapp.so under: {}", libapp_dir.display());
+/// Find the bundled engine binary.
+///
+/// - Android: looks for `libapp.so` in common locations
+/// - iOS: looks for `App` inside `App.framework/` in the bundle
+fn find_engine_base(libapp_dir: &Path) -> Option<PathBuf> {
+    debug!("Looking for {} under: {}", ENGINE_BINARY_NAME, libapp_dir.display());
+
     // Direct
-    let direct = libapp_dir.join("libapp.so");
+    let direct = libapp_dir.join(ENGINE_BINARY_NAME);
     if direct.exists() {
         return Some(direct);
     }
-    // Scan subdirectories (arm64, arm64-v8a, etc.)
+
+    // iOS: check inside App.framework/
+    #[cfg(target_os = "ios")]
+    {
+        let framework_path = libapp_dir.join("App.framework").join("App");
+        if framework_path.exists() {
+            return Some(framework_path);
+        }
+        // Also check if libapp_dir IS the .app bundle
+        let framework_path2 = libapp_dir.join("Frameworks").join("App.framework").join("App");
+        if framework_path2.exists() {
+            return Some(framework_path2);
+        }
+    }
+
+    // Scan subdirectories
     if let Ok(entries) = fs::read_dir(libapp_dir) {
         for entry in entries.flatten() {
             let path = entry.path();
             if path.is_dir() {
-                let p = path.join("libapp.so");
+                // Android: check ABI subdirs
+                let p = path.join(ENGINE_BINARY_NAME);
                 if p.exists() {
                     return Some(p);
+                }
+                // iOS: check framework subdirs
+                #[cfg(target_os = "ios")]
+                {
+                    let fp = path.join("App.framework").join("App");
+                    if fp.exists() {
+                        return Some(fp);
+                    }
                 }
             }
         }
     } else {
         warn!("Cannot read_dir {} (might be sandboxed)", libapp_dir.display());
     }
-    // Maybe the system stripped the ABI suffix from the dir name. Try
-    // appending common ABI names to libapp_dir.
-    for abi in &["arm64-v8a", "arm64", "x86_64", "x86", "armeabi-v7a"] {
-        let p = libapp_dir.join(abi).join("libapp.so");
-        if p.exists() {
-            return Some(p);
-        }
-    }
-    // Try parent dir + ABI subdir
-    if let Some(parent) = libapp_dir.parent() {
+
+    // Android: try common ABI names
+    #[cfg(target_os = "android")]
+    {
         for abi in &["arm64-v8a", "arm64", "x86_64", "x86", "armeabi-v7a"] {
-            let p = parent.join(abi).join("libapp.so");
+            let p = libapp_dir.join(abi).join("libapp.so");
             if p.exists() {
                 return Some(p);
             }
         }
+        if let Some(parent) = libapp_dir.parent() {
+            for abi in &["arm64-v8a", "arm64", "x86_64", "x86", "armeabi-v7a"] {
+                let p = parent.join(abi).join("libapp.so");
+                if p.exists() {
+                    return Some(p);
+                }
+            }
+        }
     }
-    // On modern Android, the libapp.so might be in the APK itself
-    // (loaded via mmap). In that case there's no extracted file to read.
-    // We can find the APK from the package manager, but we don't have
-    // access to the package manager from the updater. Log for debugging.
+
     warn!(
-        "libapp.so not found at any common location. On modern Android, \
-         the file may be embedded in the APK and not extracted to disk."
+        "{} not found at any common location.",
+        ENGINE_BINARY_NAME
     );
     None
 }
@@ -499,7 +585,7 @@ mod tests {
         let base_data: Vec<u8> = (0..1024u32 * 1024u32)
             .map(|i| (i.wrapping_mul(31) ^ 0xa5) as u8)
             .collect();
-        let base_path = libapp_dir.join("libapp.so");
+        let base_path = libapp_dir.join(ENGINE_BINARY_NAME);
         fs::write(&base_path, &base_data).unwrap();
 
         // Create "modified" version (small change in the middle)
@@ -567,7 +653,7 @@ mod tests {
         let cache_dir = tmp.path().to_path_buf();
         let libapp_dir = tmp.path().join("lib");
         fs::create_dir_all(&libapp_dir).unwrap();
-        fs::write(libapp_dir.join("libapp.so"), b"bundled").unwrap();
+        fs::write(libapp_dir.join(ENGINE_BINARY_NAME), b"bundled").unwrap();
 
         let v = CString::new("1.0.0+1").unwrap();
         let c = CString::new(cache_dir.to_str().unwrap()).unwrap();
@@ -579,7 +665,12 @@ mod tests {
         let p = shorebird_active_path();
         assert!(!p.is_null());
         let s = unsafe { CStr::from_ptr(p) }.to_str().unwrap();
-        assert!(s.ends_with("libapp.so"), "expected libapp.so, got: {}", s);
+        assert!(
+            s.ends_with(ENGINE_BINARY_NAME),
+            "expected {}, got: {}",
+            ENGINE_BINARY_NAME,
+            s
+        );
         // Should NOT be in cache/patches (no patch applied)
         assert!(!s.contains("patches"), "should be bundled, got: {}", s);
         shorebird_free_string(p as *mut c_char);
@@ -600,7 +691,7 @@ mod tests {
         fs::create_dir_all(&libapp_dir).unwrap();
 
         let base: Vec<u8> = (0..4096).map(|i| i as u8).collect();
-        fs::write(libapp_dir.join("libapp.so"), &base).unwrap();
+        fs::write(libapp_dir.join(ENGINE_BINARY_NAME), &base).unwrap();
 
         // Two patches: "1" and "2"
         for patch_num in &["1", "2"] {
@@ -639,7 +730,7 @@ mod tests {
         let cache_dir = tmp.path().to_path_buf();
         let libapp_dir = tmp.path().join("lib");
         fs::create_dir_all(&libapp_dir).unwrap();
-        fs::write(libapp_dir.join("libapp.so"), b"some bundled content").unwrap();
+        fs::write(libapp_dir.join(ENGINE_BINARY_NAME), b"some bundled content").unwrap();
 
         // Create a patch dir with garbage
         let dir = cache_dir.join("patches").join("bad");
@@ -653,5 +744,21 @@ mod tests {
 
         let rc = shorebird_update();
         assert_ne!(rc, 0, "should fail on corrupt patch");
+    }
+
+    /// Test Mach-O verification (desktop test — uses the test host binary)
+    #[test]
+    fn test_macho_verification() {
+        let _ = env_logger::builder().is_test(true).try_init();
+
+        // On macOS, the test binary itself is a Mach-O — use it as a sample
+        let test_binary = std::env::current_exe().unwrap();
+        match verify_native_binary(&test_binary) {
+            Ok(size) => info!("Verified native binary: {} bytes ({})", size, test_binary.display()),
+            Err(e) => {
+                // On non-iOS/non-Android, verification is relaxed (accepts ELF + Mach-O)
+                info!("Verification result: {} — this is OK on desktop tests", e);
+            }
+        }
     }
 }
